@@ -170,6 +170,7 @@ class SCAIL2Pipeline:
                  offload_model=True,
                  additional_ref_imgs: list[torch.Tensor] = None,
                  additional_ref_mask_imgs: list[torch.Tensor] = None,
+                 initial_history_pixel: torch.Tensor = None,
                  **kwargs):
         r"""
         Generates video frames from input image and text prompt using diffusion process.
@@ -206,6 +207,10 @@ class SCAIL2Pipeline:
                 Random seed for noise generation. If -1, use random seed
             offload_model (`bool`, *optional*, defaults to True):
                 If True, offloads models to CPU during generation to save VRAM
+            initial_history_pixel (`torch.Tensor`, *optional*, defaults to None):
+                Clean generated history shaped [C, T, H, W], where
+                1 <= T <= segment_overlap. The first T output frames are
+                conditioned on this history and dropped.
 
         Returns:
             torch.Tensor:
@@ -215,6 +220,16 @@ class SCAIL2Pipeline:
             raise ValueError("segment_len must be positive")
         if segment_overlap <= 0 or segment_overlap >= segment_len:
             raise ValueError("segment_overlap must be in (0, segment_len)")
+
+        if initial_history_pixel is not None:
+            if initial_history_pixel.ndim != 4:
+                raise ValueError(
+                    "initial_history_pixel must have shape [C, T, H, W]")
+            if not 0 < initial_history_pixel.shape[1] <= segment_overlap:
+                raise ValueError(
+                    "initial_history_pixel frame count must be between 1 and "
+                    f"segment_overlap ({segment_overlap}), got "
+                    f"{initial_history_pixel.shape[1]}")
 
         pose_video = pose_video.to(self.device)
         driving_mask_video = driving_mask_video.to(self.device)
@@ -351,7 +366,7 @@ class SCAIL2Pipeline:
             return latent
 
         output_segments = []
-        prev_history_pixel = None
+        prev_history_pixel = initial_history_pixel
 
         with amp.autocast(dtype=self.param_dtype), torch.no_grad(), no_sync():
 
@@ -454,9 +469,7 @@ class SCAIL2Pipeline:
 
                 history_latent = None
                 history_mask = None
-                if seg_idx > 0:
-                    if prev_history_pixel is None:
-                        raise RuntimeError("Missing previous segment history frames.")
+                if prev_history_pixel is not None:
                     history_latent = self.vae.encode([
                         prev_history_pixel.to(self.device, dtype=self.param_dtype)
                     ])[0]
@@ -512,11 +525,16 @@ class SCAIL2Pipeline:
                 segment_video = videos[0] if self.rank == 0 else None
                 if self.rank == 0:
                     if seg_idx == 0:
-                        output_segments.append(segment_video.cpu())
+                        initial_drop = (
+                            0
+                            if initial_history_pixel is None
+                            else initial_history_pixel.shape[1]
+                        )
+                        output_segments.append(
+                            segment_video[:, initial_drop:].cpu())
                     else:
                         output_segments.append(segment_video[:, segment_overlap:].cpu())
-                    if seg_idx < len(segments) - 1:
-                        prev_history_pixel = segment_video[:, -segment_overlap:].contiguous()
+                    prev_history_pixel = segment_video[:, -segment_overlap:].contiguous()
 
                 del noise, pose_latent, ref_masks, driving_masks, sample_scheduler
                 if history_latent is not None:
