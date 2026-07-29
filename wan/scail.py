@@ -32,6 +32,10 @@ from .utils.fm_solvers import (
 )
 from .utils.fm_solvers_unipc import FlowUniPCMultistepScheduler
 from .utils.lora import fuse_lora_with_diff_b
+from .utils.rolling_history import (
+    latent_frames_for_pixel_overlap,
+    select_next_rolling_history,
+)
 from .utils.scail_utils import extract_and_compress_mask_to_latent
 
 class SCAIL2Pipeline:
@@ -171,6 +175,7 @@ class SCAIL2Pipeline:
                  additional_ref_imgs: list[torch.Tensor] = None,
                  additional_ref_mask_imgs: list[torch.Tensor] = None,
                  initial_history_pixel: torch.Tensor = None,
+                 rolling_history_mode: str = 'pixel_reencode',
                  **kwargs):
         r"""
         Generates video frames from input image and text prompt using diffusion process.
@@ -211,6 +216,12 @@ class SCAIL2Pipeline:
                 Clean generated history shaped [C, T, H, W], where
                 1 <= T <= segment_overlap. The first T output frames are
                 conditioned on this history and dropped.
+            rolling_history_mode (`str`, *optional*, defaults to 'pixel_reencode'):
+                ``pixel_reencode`` preserves the original behavior: decode
+                each segment, keep its final pixel frames, and VAE-encode
+                them for the next segment. ``latent`` carries the final
+                denoised latent frames directly between internal segments.
+                Output segments are still VAE-decoded normally.
 
         Returns:
             torch.Tensor:
@@ -220,6 +231,14 @@ class SCAIL2Pipeline:
             raise ValueError("segment_len must be positive")
         if segment_overlap <= 0 or segment_overlap >= segment_len:
             raise ValueError("segment_overlap must be in (0, segment_len)")
+        if rolling_history_mode not in {'pixel_reencode', 'latent'}:
+            raise ValueError(
+                "rolling_history_mode must be 'pixel_reencode' or 'latent'")
+        if rolling_history_mode == 'latent':
+            latent_frames_for_pixel_overlap(
+                segment_overlap,
+                self.vae_stride[0],
+            )
 
         if initial_history_pixel is not None:
             if initial_history_pixel.ndim != 4:
@@ -367,6 +386,7 @@ class SCAIL2Pipeline:
 
         output_segments = []
         prev_history_pixel = initial_history_pixel
+        prev_history_latent = None
 
         with amp.autocast(dtype=self.param_dtype), torch.no_grad(), no_sync():
 
@@ -439,7 +459,8 @@ class SCAIL2Pipeline:
 
                 if self.rank == 0:
                     videos = self.vae.decode(x0)
-                return videos
+                    return videos, x0[0].detach()
+                return None, None
 
             for seg_idx, (seg_start, seg_end) in enumerate(segments):
                 logging.info(
@@ -469,7 +490,12 @@ class SCAIL2Pipeline:
 
                 history_latent = None
                 history_mask = None
-                if prev_history_pixel is not None:
+                if (
+                    rolling_history_mode == 'latent'
+                    and prev_history_latent is not None
+                ):
+                    history_latent = prev_history_latent
+                elif prev_history_pixel is not None:
                     history_latent = self.vae.encode([
                         prev_history_pixel.to(self.device, dtype=self.param_dtype)
                     ])[0]
@@ -478,8 +504,8 @@ class SCAIL2Pipeline:
                         4, lat_t, lat_h, lat_w, device=self.device, dtype=torch.float32)
                     history_mask[:, :history_t] = 1
                     logging.info(
-                        f"Using {prev_history_pixel.shape[1]} clean history frames "
-                        f"({history_t} latent frames).")
+                        f"Using {history_t} clean latent history frames "
+                        f"(mode={rolling_history_mode}).")
 
                 noise = torch.randn(
                     lat_c,
@@ -521,7 +547,12 @@ class SCAIL2Pipeline:
                 if offload_model:
                     torch.cuda.empty_cache()
 
-                videos = sample_func(noise, arg_c, arg_null, history_latent)
+                videos, final_latent = sample_func(
+                    noise,
+                    arg_c,
+                    arg_null,
+                    history_latent,
+                )
                 segment_video = videos[0] if self.rank == 0 else None
                 if self.rank == 0:
                     if seg_idx == 0:
@@ -534,9 +565,25 @@ class SCAIL2Pipeline:
                             segment_video[:, initial_drop:].cpu())
                     else:
                         output_segments.append(segment_video[:, segment_overlap:].cpu())
-                    prev_history_pixel = segment_video[:, -segment_overlap:].contiguous()
+                    (
+                        prev_history_pixel,
+                        prev_history_latent,
+                    ) = select_next_rolling_history(
+                        mode=rolling_history_mode,
+                        segment_video=segment_video,
+                        final_latent=final_latent,
+                        pixel_frames=segment_overlap,
+                        temporal_stride=self.vae_stride[0],
+                    )
 
-                del noise, pose_latent, ref_masks, driving_masks, sample_scheduler
+                del (
+                    noise,
+                    pose_latent,
+                    ref_masks,
+                    driving_masks,
+                    sample_scheduler,
+                    final_latent,
+                )
                 if history_latent is not None:
                     del history_latent, history_mask
                 if offload_model:

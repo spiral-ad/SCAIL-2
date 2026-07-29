@@ -211,6 +211,16 @@ def _parse_args():
         default=5,
         help="The number of pixel frames reused as clean history between adjacent segments.")
     parser.add_argument(
+        "--rolling_history_mode",
+        type=str,
+        choices=["pixel_reencode", "latent"],
+        default="pixel_reencode",
+        help=(
+            "How rolling history is carried between segments. "
+            "'pixel_reencode' preserves the original decoded-frame path; "
+            "'latent' carries final denoised latent frames directly."
+        ))
+    parser.add_argument(
         "--lora_path",
         type=str,
         default=None,
@@ -331,6 +341,7 @@ def generate_video(pipeline: wan.SCAIL2Pipeline, prompt: str, image_path: str, i
         sample_solver=args.sample_solver,
         segment_len=args.segment_len,
         segment_overlap=args.segment_overlap,
+        rolling_history_mode=args.rolling_history_mode,
         sampling_steps=args.sample_steps,
         guide_scale=args.sample_guide_scale,
         seed=args.base_seed,
