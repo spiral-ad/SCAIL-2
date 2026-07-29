@@ -33,7 +33,9 @@ from .utils.fm_solvers import (
 from .utils.fm_solvers_unipc import FlowUniPCMultistepScheduler
 from .utils.lora import fuse_lora_with_diff_b
 from .utils.rolling_history import (
+    build_clean_history_mask,
     latent_frames_for_pixel_overlap,
+    latent_span_for_pixel_segment,
     select_next_rolling_history,
 )
 from .utils.scail_utils import extract_and_compress_mask_to_latent
@@ -220,8 +222,9 @@ class SCAIL2Pipeline:
                 ``pixel_reencode`` preserves the original behavior: decode
                 each segment, keep its final pixel frames, and VAE-encode
                 them for the next segment. ``latent`` carries the final
-                denoised latent frames directly between internal segments.
-                Output segments are still VAE-decoded normally.
+                denoised latent frames across globally aligned latent
+                conditioning windows, stitches owned latent steps, and
+                VAE-decodes the complete result once.
 
         Returns:
             torch.Tensor:
@@ -239,6 +242,17 @@ class SCAIL2Pipeline:
                 segment_overlap,
                 self.vae_stride[0],
             )
+            latent_span_for_pixel_segment(
+                0,
+                segment_len,
+                self.vae_stride[0],
+            )
+            if (segment_len - segment_overlap) % self.vae_stride[0]:
+                raise ValueError(
+                    "direct latent segment stride must align to the VAE "
+                    "temporal stride; got segment_len="
+                    f"{segment_len}, segment_overlap={segment_overlap}, "
+                    f"temporal_stride={self.vae_stride[0]}")
 
         if initial_history_pixel is not None:
             if initial_history_pixel.ndim != 4:
@@ -341,6 +355,37 @@ class SCAIL2Pipeline:
         )  # (28, 1, H_lat, W_lat)
         lat_c = ref_latent.shape[0]
 
+        full_pose_latent = None
+        full_driving_masks = None
+        if rolling_history_mode == 'latent':
+            smpl_render_video = F.interpolate(
+                pose_video,
+                scale_factor=0.5,
+                mode='bilinear',
+                align_corners=False,
+            )
+            full_pose_latent = self.vae.encode([
+                rearrange(smpl_render_video, 't c h w -> c t h w')
+            ])[0]
+            full_driving_mask_video = F.interpolate(
+                driving_mask_video,
+                scale_factor=0.5,
+                mode='bilinear',
+                align_corners=False,
+            )
+            full_driving_masks = extract_and_compress_mask_to_latent(
+                full_driving_mask_video,
+                additional_spatial_downsample=1,
+            )
+            if full_pose_latent.shape[1] != full_driving_masks.shape[1]:
+                raise RuntimeError(
+                    "global pose and driving-mask latent timelines differ: "
+                    f"{full_pose_latent.shape[1]} != "
+                    f"{full_driving_masks.shape[1]}")
+            logging.info(
+                "Prepared globally aligned latent conditioning: "
+                f"{full_pose_latent.shape[1]} frames.")
+
         # TODO: support sequence_parallel
         max_seq_len = 1e10
         # max_seq_len = ((F - 1) // self.vae_stride[0] + 1) * lat_h * lat_w // (
@@ -385,6 +430,7 @@ class SCAIL2Pipeline:
             return latent
 
         output_segments = []
+        output_latent_segments = []
         prev_history_pixel = initial_history_pixel
         prev_history_latent = None
 
@@ -458,8 +504,11 @@ class SCAIL2Pipeline:
                     torch.cuda.empty_cache()
 
                 if self.rank == 0:
+                    final_latent = x0[0].detach()
+                    if rolling_history_mode == 'latent':
+                        return None, final_latent
                     videos = self.vae.decode(x0)
-                    return videos, x0[0].detach()
+                    return videos, final_latent
                 return None, None
 
             for seg_idx, (seg_start, seg_end) in enumerate(segments):
@@ -468,10 +517,64 @@ class SCAIL2Pipeline:
                     f"frames [{seg_start}, {seg_end})")
                 sample_scheduler, timesteps = build_sample_scheduler()
 
-                pose_segment = pose_video[seg_start:seg_end]
-                smpl_render_video = F.interpolate(
-                    pose_segment, scale_factor=0.5, mode='bilinear', align_corners=False)
-                pose_latent = self.vae.encode([rearrange(smpl_render_video, 't c h w -> c t h w')])[0]
+                if rolling_history_mode == 'latent':
+                    latent_start, latent_end = latent_span_for_pixel_segment(
+                        seg_start,
+                        seg_end,
+                        self.vae_stride[0],
+                    )
+                    if (
+                        full_pose_latent is None
+                        or full_driving_masks is None
+                    ):
+                        raise RuntimeError(
+                            "global latent conditioning is missing")
+                    pose_latent = full_pose_latent[
+                        :, latent_start:latent_end
+                    ]
+                    driving_masks = full_driving_masks[
+                        :, latent_start:latent_end
+                    ]
+                    expected_latent_frames = latent_end - latent_start
+                    if (
+                        pose_latent.shape[1] != expected_latent_frames
+                        or driving_masks.shape[1] != expected_latent_frames
+                    ):
+                        raise RuntimeError(
+                            "global latent conditioning slice is incomplete: "
+                            f"expected {expected_latent_frames}, got pose="
+                            f"{pose_latent.shape[1]}, mask="
+                            f"{driving_masks.shape[1]}")
+                    logging.info(
+                        "Using global latent conditioning slice "
+                        f"[{latent_start}, {latent_end}).")
+                else:
+                    pose_segment = pose_video[seg_start:seg_end]
+                    smpl_render_video = F.interpolate(
+                        pose_segment,
+                        scale_factor=0.5,
+                        mode='bilinear',
+                        align_corners=False,
+                    )
+                    pose_latent = self.vae.encode([
+                        rearrange(
+                            smpl_render_video,
+                            't c h w -> c t h w',
+                        )
+                    ])[0]
+                    driving_mask_segment = driving_mask_video[
+                        :, seg_start:seg_end
+                    ]
+                    driving_mask_segment = F.interpolate(
+                        driving_mask_segment,
+                        scale_factor=0.5,
+                        mode='bilinear',
+                        align_corners=False,
+                    )
+                    driving_masks = extract_and_compress_mask_to_latent(
+                        driving_mask_segment,
+                        additional_spatial_downsample=1,
+                    )
 
                 lat_t = pose_latent.shape[1]
                 _, lat_h, lat_w = ref_latent.shape[1:]
@@ -481,15 +584,9 @@ class SCAIL2Pipeline:
                     device=self.device, dtype=ref_mask_latent_28ch.dtype)
                 ref_masks = torch.cat([ref_mask_latent_28ch, null_noisy_mask], dim=1)
 
-                driving_mask_segment = driving_mask_video[:, seg_start:seg_end]
-                driving_mask_segment = F.interpolate(
-                    driving_mask_segment, scale_factor=0.5, mode='bilinear', align_corners=False)
-                driving_masks = extract_and_compress_mask_to_latent(
-                    driving_mask_segment, additional_spatial_downsample=1
-                )
-
                 history_latent = None
                 history_mask = None
+                history_t = 0
                 if (
                     rolling_history_mode == 'latent'
                     and prev_history_latent is not None
@@ -499,10 +596,13 @@ class SCAIL2Pipeline:
                     history_latent = self.vae.encode([
                         prev_history_pixel.to(self.device, dtype=self.param_dtype)
                     ])[0]
-                    history_t = min(history_latent.shape[1], lat_t)
-                    history_mask = torch.zeros(
-                        4, lat_t, lat_h, lat_w, device=self.device, dtype=torch.float32)
-                    history_mask[:, :history_t] = 1
+                if history_latent is not None:
+                    history_mask, history_t = build_clean_history_mask(
+                        history_latent,
+                        target_frames=lat_t,
+                        height=lat_h,
+                        width=lat_w,
+                    )
                     logging.info(
                         f"Using {history_t} clean latent history frames "
                         f"(mode={rolling_history_mode}).")
@@ -553,18 +653,35 @@ class SCAIL2Pipeline:
                     arg_null,
                     history_latent,
                 )
-                segment_video = videos[0] if self.rank == 0 else None
                 if self.rank == 0:
-                    if seg_idx == 0:
-                        initial_drop = (
-                            0
-                            if initial_history_pixel is None
-                            else initial_history_pixel.shape[1]
-                        )
-                        output_segments.append(
-                            segment_video[:, initial_drop:].cpu())
+                    if rolling_history_mode == 'latent':
+                        if seg_idx == 0:
+                            output_latent_segments.append(
+                                final_latent.cpu())
+                        else:
+                            if history_t <= 0:
+                                raise RuntimeError(
+                                    "direct latent segment is missing "
+                                    "clean history")
+                            output_latent_segments.append(
+                                final_latent[:, history_t:].cpu())
+                        segment_video = None
                     else:
-                        output_segments.append(segment_video[:, segment_overlap:].cpu())
+                        if videos is None:
+                            raise RuntimeError(
+                                "pixel history mode did not decode segment")
+                        segment_video = videos[0]
+                        if seg_idx == 0:
+                            initial_drop = (
+                                0
+                                if initial_history_pixel is None
+                                else initial_history_pixel.shape[1]
+                            )
+                            output_segments.append(
+                                segment_video[:, initial_drop:].cpu())
+                        else:
+                            output_segments.append(
+                                segment_video[:, segment_overlap:].cpu())
                     (
                         prev_history_pixel,
                         prev_history_latent,
@@ -596,5 +713,19 @@ class SCAIL2Pipeline:
             dist.barrier()
 
         if self.rank == 0:
+            if rolling_history_mode == 'latent':
+                if not output_latent_segments:
+                    raise RuntimeError(
+                        "direct latent generation produced no segments")
+                combined_latent = torch.cat(
+                    output_latent_segments,
+                    dim=1,
+                ).to(self.device)
+                video = self.vae.decode([combined_latent])[0]
+                if initial_history_pixel is not None:
+                    video = video[
+                        :, initial_history_pixel.shape[1]:
+                    ]
+                return video
             return torch.cat(output_segments, dim=1).to(self.device)
         return None

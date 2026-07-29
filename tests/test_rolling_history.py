@@ -18,6 +18,10 @@ SPEC.loader.exec_module(ROLLING_HISTORY)
 latent_frames_for_pixel_overlap = (
     ROLLING_HISTORY.latent_frames_for_pixel_overlap
 )
+latent_span_for_pixel_segment = (
+    ROLLING_HISTORY.latent_span_for_pixel_segment
+)
+build_clean_history_mask = ROLLING_HISTORY.build_clean_history_mask
 select_tail_history_latents = ROLLING_HISTORY.select_tail_history_latents
 select_next_rolling_history = ROLLING_HISTORY.select_next_rolling_history
 
@@ -36,6 +40,73 @@ def test_latent_frames_follow_causal_vae_timeline(
 def test_unaligned_overlap_is_rejected():
     with pytest.raises(ValueError, match="1 \\+ n \\* temporal_stride"):
         latent_frames_for_pixel_overlap(2, 4)
+
+
+def test_pixel_windows_map_to_overlapping_global_latent_windows():
+    first = latent_span_for_pixel_segment(0, 81, 4)
+    second = latent_span_for_pixel_segment(76, 157, 4)
+    third = latent_span_for_pixel_segment(152, 233, 4)
+
+    assert first == (0, 21)
+    assert second == (19, 40)
+    assert third == (38, 59)
+    assert first[1] - second[0] == 2
+    assert second[1] - third[0] == 2
+
+
+def test_carried_latent_tail_matches_next_global_conditioning_prefix():
+    global_timeline = torch.arange(78)
+    first = latent_span_for_pixel_segment(0, 81, 4)
+    second = latent_span_for_pixel_segment(76, 157, 4)
+
+    first_window = global_timeline[first[0]:first[1]]
+    second_window = global_timeline[second[0]:second[1]]
+
+    torch.testing.assert_close(first_window[-2:], second_window[:2])
+
+
+def test_dropping_latent_overlap_reconstructs_global_timeline():
+    global_timeline = torch.arange(78)
+    spans = [
+        latent_span_for_pixel_segment(start, start + 81, 4)
+        for start in (0, 76, 152, 228)
+    ]
+    windows = [
+        global_timeline[start:end]
+        for start, end in spans
+    ]
+
+    reconstructed = torch.cat(
+        [windows[0], *(window[2:] for window in windows[1:])]
+    )
+
+    torch.testing.assert_close(reconstructed, global_timeline)
+
+
+@pytest.mark.parametrize(
+    ("pixel_start", "pixel_end"),
+    [(75, 156), (76, 156)],
+)
+def test_unaligned_pixel_segments_are_rejected(pixel_start, pixel_end):
+    with pytest.raises(ValueError, match="direct latent segment"):
+        latent_span_for_pixel_segment(pixel_start, pixel_end, 4)
+
+
+def test_clean_history_mask_marks_direct_latents():
+    history = torch.zeros(16, 2, 4, 5)
+
+    mask, history_t = build_clean_history_mask(
+        history,
+        target_frames=21,
+        height=4,
+        width=5,
+    )
+
+    assert history_t == 2
+    assert mask.shape == (4, 21, 4, 5)
+    assert mask.dtype == torch.float32
+    assert torch.all(mask[:, :2] == 1)
+    assert torch.all(mask[:, 2:] == 0)
 
 
 def test_select_tail_history_latents_keeps_aligned_tail():
