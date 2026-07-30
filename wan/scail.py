@@ -10,6 +10,7 @@ from functools import partial
 
 import numpy as np
 import torch
+import kornia
 import torch.cuda.amp as amp
 import torch.distributed as dist
 import torchvision.transforms.functional as TF
@@ -177,7 +178,12 @@ class SCAIL2Pipeline:
                  additional_ref_imgs: list[torch.Tensor] = None,
                  additional_ref_mask_imgs: list[torch.Tensor] = None,
                  initial_history_pixel: torch.Tensor = None,
+                 clip_img: torch.Tensor = None,
                  rolling_history_mode: str = 'pixel_reencode',
+                 allow_partial_final_segment: bool = False,
+                 reset_seed_per_segment: bool = False,
+                 conditioning_resize_mode: str = 'bilinear',
+                 extension_color_transfer: bool = False,
                  **kwargs):
         r"""
         Generates video frames from input image and text prompt using diffusion process.
@@ -225,6 +231,18 @@ class SCAIL2Pipeline:
                 denoised latent frames across globally aligned latent
                 conditioning windows, stitches owned latent steps, and
                 VAE-decodes the complete result once.
+            clip_img (`torch.Tensor`, *optional*, defaults to None):
+                Separate raw reference for CLIP vision. ``img`` remains the
+                black-matted VAE reference used by replacement mode.
+            allow_partial_final_segment (`bool`, *optional*, defaults to False):
+                Generate a final 4n+1 partial window instead of dropping it.
+            reset_seed_per_segment (`bool`, *optional*, defaults to False):
+                Restart the fixed noise seed for every rolling window.
+            conditioning_resize_mode (`str`, *optional*, defaults to 'bilinear'):
+                Half-resolution pose/mask resize mode. ComfyUI uses ``area``.
+            extension_color_transfer (`bool`, *optional*, defaults to False):
+                Apply ComfyUI's per-frame Reinhard-Lab color transfer to each
+                extension's owned frames before they become later history.
 
         Returns:
             torch.Tensor:
@@ -237,6 +255,12 @@ class SCAIL2Pipeline:
         if rolling_history_mode not in {'pixel_reencode', 'latent'}:
             raise ValueError(
                 "rolling_history_mode must be 'pixel_reencode' or 'latent'")
+        if conditioning_resize_mode not in {'bilinear', 'area'}:
+            raise ValueError(
+                "conditioning_resize_mode must be 'bilinear' or 'area'")
+        if extension_color_transfer and rolling_history_mode != 'pixel_reencode':
+            raise ValueError(
+                "extension_color_transfer requires pixel_reencode history")
         if rolling_history_mode == 'latent':
             latent_frames_for_pixel_overlap(
                 segment_overlap,
@@ -271,6 +295,16 @@ class SCAIL2Pipeline:
         else:
             img = img.to(self.device) # 3 H W, -1 ~ 1
         ori_img = img.unsqueeze(0).to(self.device) # 1, 3, H, W
+        if clip_img is None:
+            clip_img = img
+        elif not isinstance(clip_img, torch.Tensor):
+            clip_img = TF.to_tensor(clip_img).sub_(0.5).div_(0.5).to(
+                self.device)
+        else:
+            clip_img = clip_img.to(self.device)
+        if clip_img.shape != img.shape:
+            raise ValueError(
+                f"clip_img must match img shape, got {clip_img.shape} and {img.shape}")
 
         if not isinstance(ref_mask_img, torch.Tensor):
             ref_mask_img = TF.to_tensor(ref_mask_img).sub_(0.5).div_(0.5).to(self.device) # 3 H W
@@ -314,10 +348,22 @@ class SCAIL2Pipeline:
             start = 0
             stride = segment_len - segment_overlap
             while start < total_frames:
-                end = start + segment_len
-                if end > total_frames:
+                requested_end = min(start + segment_len, total_frames)
+                keep = (
+                    ((requested_end - start - 1) // self.vae_stride[0])
+                    * self.vae_stride[0]
+                    + 1
+                )
+                end = start + keep
+                if keep <= 0:
+                    break
+                if end < start + segment_len and not allow_partial_final_segment:
+                    break
+                if segments and keep <= segment_overlap:
                     break
                 segments.append((start, end))
+                if end >= total_frames:
+                    break
                 start += stride
             return segments
 
@@ -358,20 +404,19 @@ class SCAIL2Pipeline:
         full_pose_latent = None
         full_driving_masks = None
         if rolling_history_mode == 'latent':
-            smpl_render_video = F.interpolate(
-                pose_video,
-                scale_factor=0.5,
-                mode='bilinear',
-                align_corners=False,
-            )
+            resize_kwargs = {
+                'scale_factor': 0.5,
+                'mode': conditioning_resize_mode,
+            }
+            if conditioning_resize_mode == 'bilinear':
+                resize_kwargs['align_corners'] = False
+            smpl_render_video = F.interpolate(pose_video, **resize_kwargs)
             full_pose_latent = self.vae.encode([
                 rearrange(smpl_render_video, 't c h w -> c t h w')
             ])[0]
             full_driving_mask_video = F.interpolate(
                 driving_mask_video,
-                scale_factor=0.5,
-                mode='bilinear',
-                align_corners=False,
+                **resize_kwargs,
             )
             full_driving_masks = extract_and_compress_mask_to_latent(
                 full_driving_mask_video,
@@ -412,7 +457,7 @@ class SCAIL2Pipeline:
             context_null = [t.to(self.device) for t in context_null]
 
         self.clip.model.to(self.device)
-        clip_context = self.clip.visual([img[:, None, :, :]])
+        clip_context = self.clip.visual([clip_img[:, None, :, :]])
         if offload_model:
             self.clip.model.cpu()
 
@@ -429,6 +474,32 @@ class SCAIL2Pipeline:
             latent[:, :history_t] = history_latent.to(device=latent.device, dtype=latent.dtype)
             return latent
 
+        def reinhard_lab_per_frame(video, reference):
+            """Match ComfyUI ColorTransfer(reinhard_lab, per_frame, 1)."""
+            original_dtype = video.dtype
+            target = video.movedim(0, -1).float().add(1).mul(0.5)
+            ref = reference.movedim(0, -1).float().add(1).mul(0.5)
+            target_lab = kornia.color.rgb_to_lab(
+                target.permute(0, 3, 1, 2))
+            ref_lab = kornia.color.rgb_to_lab(ref.permute(0, 3, 1, 2))
+            target_flat = target_lab.flatten(2)
+            ref_flat = ref_lab.flatten(2)
+            target_mean = target_flat.mean(dim=-1, keepdim=True)
+            target_std = target_flat.std(
+                dim=-1, keepdim=True, unbiased=False).clamp_min_(1e-6)
+            ref_mean = ref_flat.mean(dim=-1, keepdim=True).mean(
+                dim=0, keepdim=True)
+            ref_var = (
+                (ref_flat - ref_mean).square().mean(dim=-1, keepdim=True)
+            ).mean(dim=0, keepdim=True)
+            ref_std = ref_var.sqrt().clamp_min_(1e-6)
+            corrected = (
+                (target_flat - target_mean) * (ref_std / target_std)
+                + ref_mean
+            ).view_as(target_lab)
+            rgb = kornia.color.lab_to_rgb(corrected).clamp_(0, 1)
+            return rgb.permute(1, 0, 2, 3).mul(2).sub(1).to(original_dtype)
+
         output_segments = []
         output_latent_segments = []
         prev_history_pixel = initial_history_pixel
@@ -437,7 +508,43 @@ class SCAIL2Pipeline:
         with amp.autocast(dtype=self.param_dtype), torch.no_grad(), no_sync():
 
             def build_sample_scheduler():
-                if sample_solver == 'unipc':
+                if sample_solver in {'euler', 'res_2m_ode'}:
+                    # Exact ComfyUI ModelSamplingSD3 + simple schedule.
+                    base_sigmas = [
+                        (1000 - int(i * (1000 / sampling_steps))) / 1000
+                        for i in range(sampling_steps)
+                    ]
+                    shifted_sigmas = [
+                        shift * sigma / (1 + (shift - 1) * sigma)
+                        for sigma in base_sigmas
+                    ]
+                    sigmas = torch.tensor(
+                        shifted_sigmas + [0.0], dtype=torch.float32)
+
+                    class FlowEulerScheduler:
+                        def __init__(self, values):
+                            self.sigmas = values
+                            self.timesteps = values[:-1].to(
+                                self_device) * 1000
+                            self.step_index = 0
+
+                        def step(self, model_output, timestep, sample, **kwargs):
+                            dt = (
+                                self.sigmas[self.step_index + 1]
+                                - self.sigmas[self.step_index]
+                            )
+                            self.step_index += 1
+                            return (sample + model_output * dt,)
+
+                    self_device = self.device
+                    if sample_solver == 'euler':
+                        sample_scheduler = FlowEulerScheduler(sigmas)
+                    else:
+                        from lib.scail2_schedulers import FlowRes2MOdeScheduler
+                        sample_scheduler = FlowRes2MOdeScheduler(
+                            sigmas, device=self.device)
+                    timesteps = sample_scheduler.timesteps
+                elif sample_solver == 'unipc':
                     sample_scheduler = FlowUniPCMultistepScheduler(
                         num_train_timesteps=self.num_train_timesteps,
                         shift=1,
@@ -516,6 +623,8 @@ class SCAIL2Pipeline:
                     f"Processing segment {seg_idx + 1}/{len(segments)}: "
                     f"frames [{seg_start}, {seg_end})")
                 sample_scheduler, timesteps = build_sample_scheduler()
+                if reset_seed_per_segment:
+                    seed_g.manual_seed(seed)
 
                 if rolling_history_mode == 'latent':
                     latent_start, latent_end = latent_span_for_pixel_segment(
@@ -550,12 +659,14 @@ class SCAIL2Pipeline:
                         f"[{latent_start}, {latent_end}).")
                 else:
                     pose_segment = pose_video[seg_start:seg_end]
+                    resize_kwargs = {
+                        'scale_factor': 0.5,
+                        'mode': conditioning_resize_mode,
+                    }
+                    if conditioning_resize_mode == 'bilinear':
+                        resize_kwargs['align_corners'] = False
                     smpl_render_video = F.interpolate(
-                        pose_segment,
-                        scale_factor=0.5,
-                        mode='bilinear',
-                        align_corners=False,
-                    )
+                        pose_segment, **resize_kwargs)
                     pose_latent = self.vae.encode([
                         rearrange(
                             smpl_render_video,
@@ -567,9 +678,7 @@ class SCAIL2Pipeline:
                     ]
                     driving_mask_segment = F.interpolate(
                         driving_mask_segment,
-                        scale_factor=0.5,
-                        mode='bilinear',
-                        align_corners=False,
+                        **resize_kwargs,
                     )
                     driving_masks = extract_and_compress_mask_to_latent(
                         driving_mask_segment,
@@ -671,17 +780,34 @@ class SCAIL2Pipeline:
                             raise RuntimeError(
                                 "pixel history mode did not decode segment")
                         segment_video = videos[0]
+                        initial_drop = 0
                         if seg_idx == 0:
                             initial_drop = (
                                 0
                                 if initial_history_pixel is None
                                 else initial_history_pixel.shape[1]
                             )
-                            output_segments.append(
-                                segment_video[:, initial_drop:].cpu())
                         else:
-                            output_segments.append(
-                                segment_video[:, segment_overlap:].cpu())
+                            initial_drop = segment_overlap
+                        owned_video = segment_video[:, initial_drop:]
+                        color_reference = None
+                        if output_segments:
+                            color_reference = output_segments[-1][:, -1:]
+                        elif initial_history_pixel is not None:
+                            color_reference = initial_history_pixel[:, -1:].cpu()
+                        if (
+                            extension_color_transfer
+                            and color_reference is not None
+                            and owned_video.shape[1] > 0
+                        ):
+                            owned_video = reinhard_lab_per_frame(
+                                owned_video.to(self.device),
+                                color_reference.to(self.device),
+                            )
+                            segment_for_history = segment_video.clone()
+                            segment_for_history[:, initial_drop:] = owned_video
+                            segment_video = segment_for_history
+                        output_segments.append(owned_video.cpu())
                     (
                         prev_history_pixel,
                         prev_history_latent,
